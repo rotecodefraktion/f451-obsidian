@@ -8,6 +8,16 @@ Needs f451 1.6 or later and Obsidian 1.11.4 or later.
 
 ## Installation
 
+The plugin is not in Obsidian's plugin directory yet. The easiest way is
+[BRAT](https://github.com/TfTHacker/obsidian42-brat), a community plugin that installs plugins from
+GitHub and can keep them up to date:
+
+1. In Obsidian, open Settings → Community plugins, then install and enable "BRAT".
+2. In the settings of BRAT, press "Add beta plugin" and enter `rotecodefraktion/f451-obsidian`.
+3. Choose the latest version and confirm. "f451 Sync" is now among your community plugins.
+
+Without BRAT:
+
 1. Download `main.js`, `manifest.json` and `styles.css` from the latest GitHub release.
 2. Put them into `<vault>/.obsidian/plugins/f451-sync/`.
 3. In Obsidian, open Settings → Community plugins and enable "f451 Sync".
