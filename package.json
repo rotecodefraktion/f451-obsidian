@@ -1,6 +1,6 @@
 {
   "name": "f451-obsidian",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Obsidian plugin that syncs a vault with f451",
   "license": "Apache-2.0",

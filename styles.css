@@ -36,10 +36,15 @@
   background: var(--text-highlight-bg);
 }
 
-.f451-space {
+.f451-pair {
   padding-left: var(--size-4-4);
 }
 
 .f451-problems {
   user-select: text;
+}
+
+.f451-new-pages {
+  max-height: 30vh;
+  overflow: auto;
 }

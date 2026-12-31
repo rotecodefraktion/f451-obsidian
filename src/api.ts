@@ -176,6 +176,11 @@ export class F451Client {
     await this.request('POST', `/api/pages/${enc(pageId)}/review`, json({}))
   }
 
+  /** Approves and merges the open review. f451 refuses if the user may not do that. */
+  async release(pageId: string): Promise<void> {
+    await this.request('POST', `/api/pages/${enc(pageId)}/release`, json({ note: 'Synced from Obsidian' }))
+  }
+
   /** `review` is missing if the page was only a draft and is gone at once. */
   deletePage(pageId: string): Promise<{ ok: boolean; review?: unknown }> {
     return this.json('DELETE', `/api/pages/${enc(pageId)}`)

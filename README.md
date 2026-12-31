@@ -1,8 +1,9 @@
 # f451 Sync
 
-An Obsidian plugin that syncs notes with an [f451](https://github.com/rotecodefraktion/f451)
-knowledge base. You get the pages of the spaces you choose as notes. What you change arrives in
-f451 as a draft with an open review; the plugin never publishes anything itself.
+An Obsidian plugin that syncs folders of your vault with an
+[f451](https://github.com/rotecodefraktion/f451) knowledge base. You choose which folder belongs to
+which place in f451. Your notes stay where they are; what you change arrives in f451 with a review
+or, if you want that for a folder, is published directly.
 
 Needs f451 1.6 or later and Obsidian 1.11.4 or later.
 
@@ -29,8 +30,11 @@ Without BRAT:
    `http://` is only accepted for addresses in your own network (loopback, private addresses,
    `.local`, `.lan`, names without a dot).
 3. Press "Test connection".
-4. Press "Load spaces" and switch on the spaces you want. Nothing is chosen at first.
-5. Run the command "Sync with f451" or use the ribbon icon.
+4. Right-click a folder in the file list and choose "Sync with f451…", or press "Add folder" in the
+   settings. Choose the space, the place in it and what happens to your changes.
+5. Press "Save and sync". Before anything is created in f451 you see the list of the new pages.
+
+Later you sync with the command "Sync with f451" or the ribbon icon.
 
 Commands:
 
@@ -43,31 +47,46 @@ Automatic sync is off by default. When on, it runs at the chosen interval (at le
 only receives unless you also allow sending, and never opens a dialog. What needs a decision waits
 for your next manual sync.
 
-## Layout in the vault
+## Folder pairs
+
+Each pair connects a folder with a place in f451:
+
+- **Page named like the folder**: the notes become subpages of a page at the top of the space. It is
+  created if there is none.
+- **Below an existing page**: the notes become subpages of the page you choose.
+- **Whole space**: all pages of the space, at its top level or below its start page.
+
+The page a pair points to is not synced itself, only what is below it. You can have several pairs,
+also in one space, but they must not overlap.
 
 ```
-f451/                      sync folder
-  Handbook.md              root page of the space "Handbook"
-  Handbook/
-    Onboarding.md          a subpage
-    Onboarding/
-      Laptop.md            a subpage of "Onboarding"
-    _media/<page id>/      images of a page
+Knowledge/Clippings/            f451: Notes / Clippings
+  Zsh setup.md                    Zsh setup
+  AI course/                      AI course           (created for the folder)
+    Basics.md                       Basics
 ```
 
-A note keeps the frontmatter from f451 unchanged; its `id` identifies the page. Links between
-pages and to images are translated to links that work in Obsidian, and back when you send.
+In f451 every folder is a page, so the plugin creates one for each subfolder. It gets a note in the
+vault (`AI course.md` next to the folder) only once somebody writes to it in f451. A page with
+subpages from f451 becomes a note plus a folder of the same name. Images of pages from f451 are in
+`_media/<page id>/` in the synced folder.
 
-A new note without `id` below a space folder becomes a new page under the page its folder belongs
-to. If there is no such page, it is reported. A note directly in the space folder goes under the
-root page, or to the top level if the space has none.
+A new note becomes a page with its `title` property or else its file name as title, and gets the
+properties `id` and `title`; the `id` identifies the page. The other properties and the text stay as
+you have written them. Links between synced notes and to images are translated for f451, and back
+when a page comes from there.
 
-## How a change becomes a review
+The plugin asks before a pair creates its first pages and before it creates more than 10 at once.
 
-Edit a note and sync. The plugin creates a draft of the page in f451 and opens a review. Further
-changes update that draft while the review is open. Once the review is approved, the next sync gets
-the published version. A page that already has a draft the plugin did not make is left alone and
-reported.
+## What happens to a change
+
+- **With review**: the plugin creates a draft of the page in f451 and opens a review. Further
+  changes update that draft while the review is open. Every page has a review of its own.
+- **Publish directly**: the plugin also approves the review with your account, so the page is
+  published at once. The history in Git stays complete. If f451 does not let you publish, the review
+  stays open and the next sync tries again.
+
+A page that already has a draft the plugin did not make is left alone and reported.
 
 ## Conflicts
 
@@ -79,8 +98,9 @@ always keep one side.
 ## Deletions
 
 The plugin always asks, in both directions. If a note is gone from the vault, you can delete the
-page in f451 (this opens a deletion review), restore the note, or keep the page and stop syncing
-it. If a page is gone from f451, you can delete the note or keep it.
+page in f451 (with a deletion review, or at once if the folder publishes directly), restore the
+note, or keep the page and stop syncing it. If a page is gone from f451, you can delete the note or
+keep it.
 
 ## Limits
 
@@ -91,6 +111,8 @@ it. If a page is gone from f451, you can delete the note or keep it.
   Links in your other notes are only updated if "Automatically update internal links" is on in
   Obsidian under Settings → Files and links.
 - Restricted pages are skipped.
+- The vault as a whole cannot be a folder of a pair.
+- A note moved out of its synced folder counts as deleted there.
 
 ## What is stored where
 

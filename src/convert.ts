@@ -114,13 +114,6 @@ export function mediaNames(markdown: string): string[] {
   return [...new Set(names.filter((name): name is string => name !== null))]
 }
 
-/** Text of the first `# heading`. */
-export function firstHeading(markdown: string): string | null {
-  const heading = parse(markdown).children?.find((node) => node.type === 'heading' && node.depth === 1)
-  const text = (node: Node): string => node.value ?? (node.children ?? []).map(text).join('')
-  return (heading && text(heading).trim()) || null
-}
-
 // --- Finding links -------------------------------------------------------------------
 
 function parse(markdown: string): Node {

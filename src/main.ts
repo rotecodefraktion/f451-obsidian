@@ -1,7 +1,8 @@
-import { normalizePath, Notice, Plugin, type TFile } from 'obsidian'
+import { normalizePath, Notice, Plugin, type TFile, TFolder } from 'obsidian'
 import { F451Client, F451Error } from './api'
 import { obsidianDialogs, ProblemsModal } from './obsidian/dialogs'
 import { http } from './obsidian/http'
+import { type NamedPair, PairModal } from './obsidian/pair-modal'
 import { ObsidianVault } from './obsidian/vault'
 import type { SyncOptions, SyncResult } from './ports'
 import {
@@ -64,6 +65,25 @@ export default class F451Plugin extends Plugin {
       },
     })
 
+    this.registerEvent(
+      this.app.workspace.on('file-menu', (menu, file) => {
+        if (!(file instanceof TFolder) || file.isRoot()) return
+        const pair = this.settings.pairs.find((item) => item.folder === file.path)
+        menu.addItem((item) =>
+          item
+            .setTitle(pair ? 'Edit sync with f451…' : 'Sync with f451…')
+            .setIcon('refresh-cw')
+            .onClick(() => {
+              try {
+                this.editPair(pair ?? { folder: file.path })
+              } catch (error) {
+                new Notice(`f451: ${error instanceof Error ? error.message : String(error)}`)
+              }
+            }),
+        )
+      }),
+    )
+
     this.scheduleAutoSync()
   }
 
@@ -74,6 +94,21 @@ export default class F451Plugin extends Plugin {
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings)
     this.scheduleAutoSync()
+  }
+
+  /** Opens the dialog for a new or an existing pair. Throws if address or token are unusable. */
+  editPair(pair: Partial<NamedPair>, onSaved: () => void = () => undefined): void {
+    new PairModal(this.app, this.createClient(), pair, async (edited, syncNow) => {
+      const { pairs } = this.settings
+      const index = pairs.findIndex((other) => other === pair)
+      if (pairs.some((other, i) => i !== index && other.folder === edited.folder)) {
+        throw new Error('This folder is already synced.')
+      }
+      this.settings.pairs = index < 0 ? [...pairs, edited] : pairs.map((other, i) => (i === index ? edited : other))
+      await this.saveSettings()
+      onSaved()
+      if (syncNow) void this.sync('both')
+    }).open()
   }
 
   get token(): string {
@@ -116,24 +151,25 @@ export default class F451Plugin extends Plugin {
     this.syncing = true
     try {
       const client = this.createClient()
-      const { spaceIds, syncFolder, conflicts } = this.settings
-      if (spaceIds.length === 0) throw new Error('Choose the spaces to sync in the settings.')
+      const { pairs, conflicts } = this.settings
+      if (pairs.length === 0) throw new Error('Choose a folder to sync in the settings or right-click it.')
 
       this.setStatus('syncing…')
       const state = await this.readState(checkAddress(this.settings.address))
       this.state = state
+      const saveState = () => this.app.vault.adapter.write(this.statePath(), JSON.stringify(state))
       let result: SyncResult
       try {
         result = await syncVault(client, new ObsidianVault(this.app), state, {
-          syncFolder,
-          spaceIds: [...spaceIds],
+          pairs: [...pairs],
           direction,
           conflicts,
           dialogs: automatic ? null : obsidianDialogs(this.app),
           onProgress: (text) => this.setStatus(text),
+          saveState,
         })
       } finally {
-        await this.app.vault.adapter.write(this.statePath(), JSON.stringify(state))
+        await saveState()
       }
 
       const summary = summarize(result)
@@ -187,8 +223,9 @@ export default class F451Plugin extends Plugin {
   }
 }
 
-function summarize({ pulled, pushed, deleted, waiting, problems }: SyncResult): string {
+function summarize({ pulled, pushed, published, deleted, waiting, problems }: SyncResult): string {
   const parts = [`${pulled} received`, `${pushed} sent`]
+  if (published > 0) parts.push(`${published} published`)
   if (deleted > 0) parts.push(`${deleted} deleted`)
   if (waiting > 0) parts.push(`${waiting} waiting for a decision`)
   if (problems.length > 0) parts.push(`${problems.length} problem(s)`)

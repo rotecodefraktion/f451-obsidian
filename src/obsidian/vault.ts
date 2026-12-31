@@ -97,7 +97,13 @@ export class ObsidianVault implements VaultPort {
     const parts = normalizePath(path).split('/').slice(0, -1)
     for (let i = 1; i <= parts.length; i++) {
       const folder = parts.slice(0, i).join('/')
-      if (!(await this.app.vault.adapter.exists(folder))) await this.app.vault.createFolder(folder)
+      if (await this.exists(folder)) continue
+      try {
+        await this.app.vault.createFolder(folder)
+      } catch (error) {
+        // Notes are written a few at a time; another one may have created it meanwhile.
+        if (!(await this.exists(folder))) throw error
+      }
     }
   }
 }

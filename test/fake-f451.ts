@@ -38,6 +38,8 @@ export class FakeF451 {
   requests: string[] = []
   /** Called before a request is answered; may answer it itself. */
   intercept: (line: string) => HttpResponse | undefined = () => undefined
+  /** Lines f451 adds to the frontmatter of a released page. */
+  addedProperties = ''
   private nextId = 1
 
   constructor() {
@@ -59,7 +61,8 @@ export class FakeF451 {
   /** Merges the review of a draft. */
   release(id: string): void {
     const draft = this.drafts.get(id)!
-    this.main.set(id, { ...draft, title: readFrontmatter(draft.text).title ?? draft.title })
+    const text = draft.text.replace('---\n', `---\n${this.addedProperties}`)
+    this.main.set(id, { ...draft, text, title: readFrontmatter(draft.text).title ?? draft.title })
     this.discard(id)
   }
 
@@ -119,6 +122,13 @@ export class FakeF451 {
       }
     }
 
+    if (route === 'POST pages/release' && this.deletions.delete(id)) {
+      const { path } = this.main.get(id)!
+      const folder = path.slice(0, -'index.md'.length)
+      for (const page of [...this.main.values()]) if (page.path.startsWith(folder)) this.main.delete(page.id)
+      return answer(200, { mergeSha: 'm' })
+    }
+
     // Everything else is about the draft of a page.
     if (route === 'POST pages/draft' && !this.drafts.has(id)) this.drafts.set(id, { ...this.main.get(id)! })
     const draft = this.drafts.get(id)
@@ -149,6 +159,10 @@ export class FakeF451 {
         }
         this.reviews.add(id)
         return answer(200, { number: 1 })
+      case 'POST pages/release':
+        if (!this.reviews.has(id)) return answer(409, { error: 'No open review' })
+        this.release(id)
+        return answer(200, { mergeSha: 'm' })
     }
     return answer(404, { message: `Route ${route} not found`, error: 'Not Found', statusCode: 404 })
   }

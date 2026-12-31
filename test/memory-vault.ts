@@ -12,7 +12,7 @@ export class MemoryVault implements VaultPort {
   }
 
   async exists(path: string): Promise<boolean> {
-    return this.files.has(path)
+    return this.files.has(path) || [...this.files.keys()].some((file) => file.startsWith(`${path}/`))
   }
 
   async read(path: string): Promise<string> {

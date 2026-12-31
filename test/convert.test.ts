@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { firstHeading, localFiles, mediaNames, toF451, toVault, type ConvertContext } from '../src/convert'
+import { localFiles, mediaNames, toF451, toVault, type ConvertContext } from '../src/convert'
 
 const pages: Record<string, { path: string; title: string }> = {
   'p-1': { path: 'Wiki/Docs/Install.md', title: 'Install' },
@@ -136,12 +136,5 @@ describe('mediaNames', () => {
   it('lists decoded names once and no unsafe ones', () => {
     const text = '![](_media/a%20b.png) [x](_media/a%20b.png) ![](_media/%2e%2e/x.png) ![](other.png)'
     expect(mediaNames(text)).toEqual(['a b.png'])
-  })
-})
-
-describe('firstHeading', () => {
-  it('ignores frontmatter, code and lower levels', () => {
-    expect(firstHeading('---\n# no\n---\n\n```\n# no\n```\n\n## no\n\n# The *title*\n')).toBe('The title')
-    expect(firstHeading('Text')).toBeNull()
   })
 })

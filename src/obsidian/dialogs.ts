@@ -1,15 +1,17 @@
-import { type App, Modal, Setting } from 'obsidian'
+import { type App, type DropdownComponent, Modal, Setting } from 'obsidian'
 import type {
   Conflict,
   ConflictChoice,
   Deletion,
   DeletionChoice,
   Dialogs,
+  NewPages,
   SyncProblem,
 } from '../ports'
 
 export function obsidianDialogs(app: App): Dialogs {
   return {
+    newPages: (items) => new Promise((resolve) => new NewPagesModal(app, items, resolve).open()),
     conflicts: (items) =>
       items.length === 0
         ? Promise.resolve(new Map())
@@ -19,6 +21,60 @@ export function obsidianDialogs(app: App): Dialogs {
         ? Promise.resolve(new Map())
         : new Promise((resolve) => new DeletionModal(app, items, resolve).open()),
   }
+}
+
+/** Shows what is about to be created in f451. Closing creates nothing. */
+class NewPagesModal extends Modal {
+  private accepted = false
+
+  constructor(
+    app: App,
+    private items: NewPages[],
+    private done: (accepted: boolean) => void,
+  ) {
+    super(app)
+  }
+
+  onOpen(): void {
+    this.setTitle('New pages in f451')
+    const el = this.contentEl
+    let total = 0
+    for (const { folder, target, notes, folders, publish } of this.items) {
+      total += notes.length + folders.length
+      el.createEl('h4', { text: `${folder} → ${target}` })
+      const parts = [count(notes.length, 'note')]
+      if (folders.length > 0) parts.push(`${count(folders.length, 'folder')} that will get a page`)
+      el.createEl('p', {
+        text:
+          `${parts.join(' and ')}. ` +
+          (publish ? 'Published directly under your account.' : 'Each page gets a review of its own in f451.'),
+      })
+      const list = el.createEl('ul', { cls: 'f451-new-pages' })
+      for (const path of folders) list.createEl('li', { text: `${path.slice(folder.lastIndexOf('/') + 1)}/` })
+      for (const path of notes) list.createEl('li', { text: path.slice(folder.length + 1) })
+    }
+    el.createEl('p', { text: 'Your notes get the properties "id" and "title", so that they find their page again.' })
+    new Setting(el)
+      .addButton((button) => button.setButtonText('Not now').onClick(() => this.close()))
+      .addButton((button) =>
+        button
+          .setButtonText(`Create ${count(total, 'page')}`)
+          .setCta()
+          .onClick(() => {
+            this.accepted = true
+            this.close()
+          }),
+      )
+  }
+
+  onClose(): void {
+    this.contentEl.empty()
+    this.done(this.accepted)
+  }
+}
+
+function count(n: number, what: string): string {
+  return `${n} ${what}${n === 1 ? '' : 's'}`
 }
 
 const CONFLICT_REASON: Record<Conflict['kind'], string> = {
@@ -105,10 +161,28 @@ class DeletionModal extends Modal {
     const el = this.contentEl
     el.createEl('p', {
       text:
-        'These pages are gone on one side. Deleting in f451 opens a review; ' +
-        'the page stays until that is approved.',
+        'These pages are gone on one side. Deleting in f451 opens a review, and the page stays until ' +
+        'that is approved. For folders that publish directly it is deleted at once.',
     })
 
+    const dropdowns: DropdownComponent[] = []
+    // Only choices that every page has.
+    const canRestore = this.items.every((item) => item.missingIn === 'vault')
+    if (this.items.length > 1) {
+      new Setting(el).setName(`All ${this.items.length} pages`).addDropdown((dropdown) =>
+        dropdown
+          .addOptions({
+            skip: 'Decide later',
+            delete: 'Delete on the other side, too',
+            ...(canRestore ? { restore: 'Restore the notes' } : {}),
+            keep: 'Keep what is left, stop syncing',
+          })
+          .onChange((value) => {
+            for (const each of dropdowns) each.setValue(value)
+            for (const { pageId } of this.items) this.choices.set(pageId, value as DeletionChoice)
+          }),
+      )
+    }
     for (const item of this.items) {
       const options: Partial<Record<DeletionChoice, string>> =
         item.missingIn === 'vault'
@@ -127,12 +201,13 @@ class DeletionModal extends Modal {
       new Setting(el)
         .setName(item.title)
         .setDesc(`${where}: ${item.path}`)
-        .addDropdown((dropdown) =>
+        .addDropdown((dropdown) => {
+          dropdowns.push(dropdown)
           dropdown
             .addOptions(options as Record<string, string>)
             .setValue('skip')
-            .onChange((value) => this.choices.set(item.pageId, value as DeletionChoice)),
-        )
+            .onChange((value) => this.choices.set(item.pageId, value as DeletionChoice))
+        })
     }
 
     new Setting(el).addButton((button) =>

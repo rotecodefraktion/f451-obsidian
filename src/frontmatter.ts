@@ -28,6 +28,12 @@ export function readFrontmatter(text: string): Frontmatter {
   return { id: read('id'), title: read('title'), valid: true }
 }
 
+/** The frontmatter block with its fences, and the rest. */
+export function splitFrontmatter(text: string): [string, string] {
+  const length = BLOCK.exec(text)?.[0].length ?? 0
+  return [text.slice(0, length), text.slice(length)]
+}
+
 /** Sets `id` and `title`; the rest of the text stays as written. */
 export function withIdAndTitle(text: string, id: string, title: string): string {
   const block = BLOCK.exec(text)

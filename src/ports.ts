@@ -70,20 +70,47 @@ export interface Deletion {
  *  missing in the vault). `keep`: keep what is left and stop syncing the page. */
 export type DeletionChoice = 'delete' | 'restore' | 'keep' | 'skip'
 
+/** What a sync is about to create in f451 for one folder pair. */
+export interface NewPages {
+  folder: string
+  /** Where the pages go, for reading. */
+  target: string
+  /** Vault paths of the notes. */
+  notes: string[]
+  /** Folders that get a page of their own. */
+  folders: string[]
+  publish: boolean
+}
+
 export interface Dialogs {
+  /** `false`: create nothing for now. */
+  newPages(items: NewPages[]): Promise<boolean>
   /** Missing answers count as `skip`. */
   conflicts(items: Conflict[]): Promise<Map<string, ConflictChoice>>
   deletions(items: Deletion[]): Promise<Map<string, DeletionChoice>>
 }
 
+/** A folder of the vault and the place in f451 whose subpages are its notes. */
+export interface FolderPair {
+  folder: string
+  spaceId: string
+  /** `new`: a page named like the folder at the top of the space, created if it is missing.
+   *  `space`: the top of the space. `page`: the page `pageId`. */
+  target: 'new' | 'space' | 'page'
+  pageId?: string
+  /** Publish changes at once instead of leaving a review open. */
+  publish: boolean
+}
+
 export interface SyncOptions {
-  syncFolder: string
-  spaceIds: string[]
+  pairs: FolderPair[]
   direction: 'both' | 'pull' | 'push'
   conflicts: 'ask' | 'vault' | 'f451'
   /** `null` in an automatic sync: what needs a decision is only counted. */
   dialogs: Dialogs | null
   onProgress: (text: string) => void
+  /** Stores the state, so that little is lost if Obsidian is closed during a long sync. */
+  saveState: () => Promise<void>
 }
 
 export interface SyncProblem {
@@ -96,6 +123,8 @@ export interface SyncResult {
   pulled: number
   /** Drafts created or updated. */
   pushed: number
+  /** Those of them that were published directly. */
+  published: number
   deleted: number
   /** Conflicts and deletions that still need a decision. */
   waiting: number

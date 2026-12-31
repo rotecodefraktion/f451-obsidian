@@ -1,10 +1,10 @@
-import { type App, normalizePath, Notice, PluginSettingTab, Setting } from 'obsidian'
+import { type App, Notice, PluginSettingTab, Setting } from 'obsidian'
 import type F451Plugin from './main'
+import type { NamedPair } from './obsidian/pair-modal'
 
 export interface F451Settings {
   address: string
-  syncFolder: string
-  spaceIds: string[]
+  pairs: NamedPair[]
   conflicts: 'ask' | 'vault' | 'f451'
   autoSync: boolean
   autoMinutes: number
@@ -13,8 +13,7 @@ export interface F451Settings {
 
 export const DEFAULT_SETTINGS: F451Settings = {
   address: '',
-  syncFolder: 'f451',
-  spaceIds: [],
+  pairs: [],
   conflicts: 'ask',
   autoSync: false,
   autoMinutes: 15,
@@ -49,8 +48,6 @@ function isLocalHost(host: string): boolean {
 }
 
 export class F451SettingTab extends PluginSettingTab {
-  private spaces: { id: string; name: string; canWrite: boolean }[] | null = null
-
   constructor(
     app: App,
     private plugin: F451Plugin,
@@ -70,7 +67,6 @@ export class F451SettingTab extends PluginSettingTab {
       .addText((text) =>
         text.setValue(settings.address).onChange(async (value) => {
           settings.address = value.trim()
-          this.spaces = null
           await save()
         }),
       )
@@ -85,7 +81,6 @@ export class F451SettingTab extends PluginSettingTab {
         text.inputEl.type = 'password'
         text.setValue(this.plugin.token).onChange(async (value) => {
           this.plugin.token = value.trim()
-          this.spaces = null
           // Restarts the automatic sync, which stops when a token is refused.
           await save()
         })
@@ -101,29 +96,35 @@ export class F451SettingTab extends PluginSettingTab {
     )
 
     new Setting(el)
-      .setName('Sync folder')
-      .setDesc('Folder in the vault for the pages from f451')
-      .addText((text) =>
-        text.setValue(settings.syncFolder).onChange(async (value) => {
-          const folder = normalizePath(value.trim())
-          settings.syncFolder =
-            folder === '/' || folder === '' ? DEFAULT_SETTINGS.syncFolder : folder
-          await save()
-        }),
-      )
-
-    new Setting(el)
-      .setName('Spaces')
-      .setDesc(`Only chosen spaces are synced. Chosen: ${settings.spaceIds.length}`)
+      .setName('Folders')
+      .setDesc('Which folder of the vault belongs to which place in f451. You can also right-click a folder.')
       .addButton((button) =>
-        button.setButtonText('Load spaces').onClick(() =>
-          this.attempt(async () => {
-            this.spaces = await this.plugin.createClient().spaces()
-            this.display()
-          }),
-        ),
+        button
+          .setButtonText('Add folder')
+          .setCta()
+          .onClick(() => this.edit({})),
       )
-    if (this.spaces) this.showSpaces(this.spaces)
+    for (const pair of settings.pairs) {
+      new Setting(el.createDiv({ cls: 'f451-pair' }))
+        .setName(`${pair.folder} ↔ ${pair.label}`)
+        .setDesc(pair.publish ? 'Published directly' : 'With review')
+        .addExtraButton((button) =>
+          button
+            .setIcon('pencil')
+            .setTooltip('Edit')
+            .onClick(() => this.edit(pair)),
+        )
+        .addExtraButton((button) =>
+          button
+            .setIcon('trash-2')
+            .setTooltip('Stop syncing this folder. Notes and pages stay.')
+            .onClick(async () => {
+              settings.pairs = settings.pairs.filter((other) => other !== pair)
+              await save()
+              this.display()
+            }),
+        )
+    }
 
     new Setting(el)
       .setName('Conflicts')
@@ -163,7 +164,7 @@ export class F451SettingTab extends PluginSettingTab {
 
     new Setting(el)
       .setName('Automatic sync also sends changes')
-      .setDesc('Changed notes become drafts with an open review without you starting it.')
+      .setDesc('Sends to every folder pair without you starting it, with review or directly as set there.')
       .addToggle((toggle) =>
         toggle.setValue(settings.autoSend).onChange(async (value) => {
           settings.autoSend = value
@@ -172,28 +173,8 @@ export class F451SettingTab extends PluginSettingTab {
       )
   }
 
-  private showSpaces(spaces: { id: string; name: string; canWrite: boolean }[]): void {
-    const settings = this.plugin.settings
-    // A chosen space that f451 no longer lists must still be removable.
-    const gone = settings.spaceIds
-      .filter((id) => !spaces.some((space) => space.id === id))
-      .map((id) => ({ id, name: `${id} (not available)`, canWrite: true }))
-
-    for (const space of [...spaces, ...gone]) {
-      new Setting(this.containerEl.createDiv({ cls: 'f451-space' }))
-        .setName(space.name)
-        .setDesc(space.canWrite ? '' : 'read only')
-        .addToggle((toggle) =>
-          toggle.setValue(settings.spaceIds.includes(space.id)).onChange(async (value) => {
-            const others = settings.spaceIds.filter((id) => id !== space.id)
-            settings.spaceIds = value ? [...others, space.id] : others
-            await this.plugin.saveSettings()
-          }),
-        )
-    }
-    if (spaces.length === 0 && gone.length === 0) {
-      this.containerEl.createEl('p', { text: 'f451 lists no spaces for this token.' })
-    }
+  private edit(pair: Partial<NamedPair>): void {
+    void this.attempt(async () => this.plugin.editPair(pair, () => this.display()))
   }
 
   private async attempt(action: () => Promise<void>): Promise<void> {

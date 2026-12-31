@@ -1,14 +1,16 @@
 import { F451Error, UPLOAD_TYPES, type F451Client, type PageInfo, type PageText } from './api'
-import { firstHeading, localFiles, mediaNames, relink, toF451, toVault, type ConvertContext } from './convert'
-import { readFrontmatter, withIdAndTitle } from './frontmatter'
+import { localFiles, mediaNames, relink, toF451, toVault, type ConvertContext } from './convert'
+import { readFrontmatter, splitFrontmatter, withIdAndTitle } from './frontmatter'
 import { gitBlobSha } from './git-sha'
-import { basename, dirname, layout, MEDIA, mediaFolder, spaceFolders } from './layout'
+import { basename, dirname, folderOf, isInside, layout, MEDIA, mediaFolder } from './layout'
 import { plan } from './plan'
 import type {
   Conflict,
   ConflictChoice,
   Deletion,
   DeletionChoice,
+  FolderPair,
+  NewPages,
   SyncOptions,
   SyncProblem,
   SyncResult,
@@ -18,13 +20,28 @@ import type { PageState, SyncState } from './state'
 
 const PARALLEL = 4
 const NO_WRITE = 'You may not write in this space.'
+/** Up to this many new pages are created without asking, once a pair is in use. */
+const ASK_ABOVE = 10
 
 interface Space {
   id: string
+  name: string
   canWrite: boolean
-  folder: string
+  pages: PageInfo[]
   /** Pages with an open deletion review; `null` if unknown. */
   deletions: Set<string> | null
+}
+
+/** A folder pair whose space and page were found. */
+interface Root {
+  folder: string
+  space: Space
+  /** The page whose subpages are the notes; it is not synced itself. `null` is the top level of
+   *  a space without a root page, `undefined` a page that is still to be created. */
+  top: string | null | undefined
+  /** Where that is, for reading. */
+  target: string
+  publish: boolean
 }
 
 interface Page extends PageInfo {
@@ -47,7 +64,7 @@ interface OpenConflict {
 }
 
 /**
- * Syncs the chosen spaces. Changes `state` step by step, so that it is correct even if the
+ * Syncs the folder pairs. Changes `state` step by step, so that it is correct even if the
  * sync aborts; the caller saves it in any case. Rejects only if the token is refused, the
  * server cannot be reached or the list of spaces cannot be loaded.
  */
@@ -61,16 +78,21 @@ export function syncVault(
 }
 
 class Sync {
-  private readonly result: SyncResult = { pulled: 0, pushed: 0, deleted: 0, waiting: 0, problems: [] }
-  private readonly syncFolder: string
+  private readonly result: SyncResult = { pulled: 0, pushed: 0, published: 0, deleted: 0, waiting: 0, problems: [] }
   private readonly mayPull: boolean
   private readonly mayPush: boolean
 
-  /** Only spaces whose pages could be loaded; everything else is left alone. */
+  /** Only pairs that could be loaded; everything else is left alone. */
+  private readonly roots: Root[] = []
   private readonly spaces = new Map<string, Space>()
+  /** All pages of these spaces. */
+  private readonly known = new Map<string, Page>()
+  /** The pages that belong to a pair. */
   private readonly pages = new Map<string, Page>()
   /** Vault path per page as f451's titles have it. */
-  private readonly layout = new Map<string, string>()
+  private layout = new Map<string, string>()
+  /** Pages created by this sync; the lists from f451 are older. */
+  private readonly created = new Set<string>()
 
   /** Notes that belong to a page, by page id. */
   private notes = new Map<string, Note>()
@@ -91,7 +113,6 @@ class Sync {
     private readonly state: SyncState,
     private readonly options: SyncOptions,
   ) {
-    this.syncFolder = options.syncFolder.replace(/^\/+|\/+$/g, '')
     this.mayPull = options.direction !== 'push'
     this.mayPush = options.direction !== 'pull'
   }
@@ -99,9 +120,12 @@ class Sync {
   async run(): Promise<SyncResult> {
     this.options.onProgress('Loading the list of pages')
     await this.loadSpaces()
+    for (const pair of this.options.pairs) await this.guard(pair.folder, () => this.openPair(pair))
+    this.placePages()
 
     this.options.onProgress('Reading the notes')
     await this.scan()
+    await this.followFolders()
     // Obsidian may update links in other notes when a note moves, so read them again.
     if (this.mayPull && (await this.moveNotes())) await this.scan()
     this.result.problems.push(...this.scanProblems)
@@ -112,7 +136,9 @@ class Sync {
     if (this.mayPush) await this.createPages()
 
     const ids = new Set(this.pages.keys())
-    for (const [id, entry] of Object.entries(this.state.pages)) if (this.spaces.has(entry.spaceId)) ids.add(id)
+    for (const [id, entry] of Object.entries(this.state.pages)) {
+      if (this.rootOf(entry.path) || (entry.isFolder && this.isTop(id))) ids.add(id)
+    }
     let done = 0
     await inGroups([...ids], async (id) => {
       await this.guard(this.nameOf(id), () => this.syncPage(id))
@@ -121,7 +147,12 @@ class Sync {
 
     for (const [index, id] of this.toPush.entries()) {
       this.options.onProgress(`Sending drafts (${index + 1}/${this.toPush.length})`)
-      await this.guard(this.nameOf(id), () => this.push(id, this.notes.get(id)!))
+      await this.guard(this.nameOf(id), async () => {
+        const note = this.notes.get(id)
+        if (note) await this.push(id, note)
+        else await this.submit(id, this.state.pages[id]!.pushed!.draftSha)
+      })
+      await this.options.saveState()
     }
 
     await this.resolveConflicts()
@@ -133,9 +164,7 @@ class Sync {
 
   private async loadSpaces(): Promise<void> {
     const listed = await this.client.spaces()
-    const folders = spaceFolders(this.syncFolder, listed)
-
-    for (const id of this.options.spaceIds) {
+    for (const id of new Set(this.options.pairs.map((pair) => pair.spaceId))) {
       const space = listed.find((item) => item.id === id)
       if (!space) {
         this.problem(id, 'The space is not in f451 or you have no access.')
@@ -145,19 +174,114 @@ class Sync {
         // Before the pages: a deletion released in between must not look discarded.
         const deletions = await this.loadDeletions(id)
         const pages = await this.client.pages(id)
-        const folder = folders.get(id)!
-        this.spaces.set(id, { id, canWrite: space.canWrite, folder, deletions })
-        for (const page of pages) {
-          this.pages.set(page.id, { ...page, spaceId: id })
-          const entry = this.state.pages[page.id]
-          if (!entry) continue
-          // A page that was gone from f451 is back.
-          if (isForgotten(entry)) delete this.state.pages[page.id]
-          else entry.spaceId = id
-        }
-        for (const [pageId, path] of layout(folder, pages)) this.layout.set(pageId, path)
+        this.spaces.set(id, { id, name: space.name, canWrite: space.canWrite, pages, deletions })
+        for (const page of pages) this.known.set(page.id, { ...page, spaceId: id })
       })
     }
+  }
+
+  /** Finds the pair's page and the pages that belong to the pair. */
+  private async openPair(pair: FolderPair): Promise<void> {
+    const space = this.spaces.get(pair.spaceId)
+    if (!space) return
+    const { folder } = pair
+    if (this.roots.some((root) => root.folder === folder || isInside(folder, root.folder) || isInside(root.folder, folder))) {
+      throw new Error('This folder overlaps with the folder of another pair.')
+    }
+    const top = await this.findTop(pair, space)
+    const rootPage = rootPageOf(space)
+    const isBelow = (id: string, above: string | null | undefined): boolean =>
+      above !== undefined && id !== above && (above === null || above === rootPage || this.ancestors(id).includes(above))
+    const overlaps = this.roots.some(
+      (root) =>
+        root.space === space &&
+        ((root.top !== undefined && (root.top === top || (top && isBelow(top, root.top)) || (root.top && isBelow(root.top, top)))) ||
+          (top === undefined && (root.top === null || root.top === rootPage))),
+    )
+    if (overlaps) throw new Error('The place in f451 overlaps with the one of another pair.')
+
+    const name = top === undefined ? basename(folder) : top === null || top === rootPage ? null : this.nameOf(top)
+    const root: Root = {
+      folder,
+      space,
+      top,
+      target: name === null ? space.name : `${space.name} / ${name}`,
+      publish: pair.publish,
+    }
+    this.roots.push(root)
+
+    for (const page of space.pages) {
+      const entry = this.state.pages[page.id]
+      if (page.id === top) continue
+      // A note keeps its page, wherever that was moved in f451.
+      const isMine = entry !== undefined && isInside(entry.path, folder)
+      if (!isMine) {
+        if (!isBelow(page.id, top)) continue
+        if (entry && this.options.pairs.some((other) => isInside(entry.path, other.folder))) continue
+      }
+      this.pages.set(page.id, { ...page, spaceId: space.id })
+      // The page was gone from f451 and is back, or it belonged to a pair that no longer exists.
+      if (entry && (isForgotten(entry) || !isMine)) delete this.state.pages[page.id]
+      else if (entry) entry.spaceId = space.id
+    }
+  }
+
+  private async findTop(pair: FolderPair, space: Space): Promise<string | null | undefined> {
+    const rootPage = rootPageOf(space)
+    if (pair.target === 'space') return rootPage
+    if (pair.target === 'page') {
+      if (this.known.get(pair.pageId ?? '')?.spaceId !== space.id) {
+        throw new Error('The page chosen for this folder is no longer in f451. Choose another one in the settings.')
+      }
+      return pair.pageId!
+    }
+    const path = `${pair.folder}.md`
+    for (const [id, entry] of Object.entries(this.state.pages)) {
+      if (!entry.isFolder || entry.path !== path || entry.spaceId !== space.id) continue
+      if (this.known.has(id) || (entry.baseSha === null && (await this.client.getDraft(id)))) return id
+      delete this.state.pages[id]
+    }
+    const title = basename(pair.folder)
+    const page = space.pages.find(
+      (item) => item.title === title && item.id !== rootPage && (item.parentId === null || item.parentId === rootPage),
+    )
+    if (!page) return undefined
+    this.rememberFolder(page.id, title, path, space, page.sha)
+    return page.id
+  }
+
+  private rememberFolder(id: string, title: string, path: string, space: Space, baseSha: string | null): PageState {
+    const entry = { spaceId: space.id, title, path, placedAt: path, baseSha, localSha: baseSha ?? '', isFolder: true }
+    return (this.state.pages[id] = entry)
+  }
+
+  private placePages(): void {
+    this.layout = new Map()
+    const folders = new Map<string, string>()
+    for (const [id, entry] of Object.entries(this.state.pages)) if (entry.isFolder) folders.set(id, entry.path)
+    for (const root of this.roots) {
+      const pages = root.space.pages.filter(({ id }) => {
+        const entry = this.state.pages[id]
+        return this.pages.has(id) && (entry ? isInside(entry.path, root.folder) : this.rootOfPage(id) === root)
+      })
+      for (const [id, path] of layout(root.folder, pages, folders)) this.layout.set(id, path)
+    }
+  }
+
+  /** The user has moved or renamed a folder: its page goes on standing for it. */
+  private async followFolders(): Promise<void> {
+    let moved = false
+    for (const [id, entry] of Object.entries(this.state.pages)) {
+      if (!entry.isFolder || !this.rootOf(entry.path) || (await this.vault.exists(folderOf(entry.path)))) continue
+      const places = new Set<string>()
+      for (const [child, note] of this.notes) if (this.known.get(child)?.parentId === id) places.add(dirname(note.path))
+      const [place] = places
+      if (places.size !== 1 || !place || !this.rootOf(place)) continue
+      if (Object.values(this.state.pages).some((other) => other.path === `${place}.md`)) continue
+      entry.path = `${place}.md`
+      moved = true
+    }
+    if (moved) this.placePages()
   }
 
   private async loadDeletions(spaceId: string): Promise<Set<string> | null> {
@@ -180,10 +304,12 @@ class Sync {
     this.newNotes = []
     this.scanProblems = []
 
-    const media = [...this.spaces.values()].map((space) => `${space.folder}/${MEDIA}/`)
-    const paths = (await this.vault.listNotes(this.syncFolder))
-      .filter((path) => !media.some((folder) => path.startsWith(folder)))
-      .sort()
+    const paths: string[] = []
+    for (const { folder } of this.roots) {
+      const notes = await this.vault.listNotes(folder)
+      paths.push(...notes.filter((path) => !isInside(path, `${folder}/${MEDIA}`)))
+    }
+    paths.sort()
     const all: Note[] = []
     await inGroups(paths, async (path) => {
       try {
@@ -241,8 +367,8 @@ class Sync {
         baseSha: '',
         localSha: '',
       }
-    } else if (this.spaceOf(note.path)) {
-      this.scanProblems.push({ where: note.path, message: `f451 has no page with the id "${id}" in this space.` })
+    } else {
+      this.scanProblems.push({ where: note.path, message: `f451 has no page with the id "${id}" at this place.` })
     }
   }
 
@@ -253,7 +379,7 @@ class Sync {
       const entry = this.state.pages[id]
       const target = this.layout.get(id)
       if (!entry || entry.ignored || target === undefined || this.pages.get(id)?.restricted) continue
-      if (entry.baseSha === null) {
+      if (entry.baseSha === null || entry.placedAt === '') {
         // Released now: the user has chosen the place, so the note stays there.
         entry.placedAt = target
       } else if (entry.path === entry.placedAt && entry.path !== target) {
@@ -291,12 +417,12 @@ class Sync {
 
   private mapPaths(): void {
     const add = (path: string, id: string | null): void => {
-      if (!this.idByPath.has(path)) this.idByPath.set(path, id)
+      if (path !== '' && !this.idByPath.has(path)) this.idByPath.set(path, id)
     }
     for (const note of this.newNotes) add(note.path, null)
     for (const [id, note] of this.notes) add(note.path, id)
-    for (const [id, path] of this.layout) {
-      if (!this.state.pages[id] && !this.pages.get(id)?.restricted) add(path, id)
+    for (const id of this.layout.keys()) {
+      if (!this.state.pages[id] && !this.pages.get(id)?.restricted) add(this.placeOf(id)!, id)
     }
     // Links in notes may still lead to where a page was before.
     for (const [id, entry] of Object.entries(this.state.pages)) {
@@ -318,7 +444,7 @@ class Sync {
     }
     for (const [id, note] of this.notes) {
       const entry = this.state.pages[id]
-      if (!entry || !this.spaces.has(entry.spaceId)) continue
+      if (!entry) continue
       await this.guard(note.path, async () => {
         const text = relink(note.text, this.context(id, note.path), movedTo)
         if (text !== note.text && (await this.replaceNote(note, text))) note.text = text
@@ -327,69 +453,161 @@ class Sync {
   }
 
   private context(pageId: string, notePath: string): ConvertContext {
-    const spaceId = this.pages.get(pageId)?.spaceId ?? this.state.pages[pageId]?.spaceId ?? ''
     return {
       notePath,
-      mediaFolder: mediaFolder(this.spaces.get(spaceId)!.folder, pageId),
+      mediaFolder: mediaFolder(this.rootOf(notePath)!.folder, pageId),
       pathOf: (id) => {
         const entry = this.state.pages[id]
-        const planned = entry || this.pages.get(id)?.restricted ? undefined : this.layout.get(id)
-        return this.notes.get(id)?.path ?? (entry && !entry.ignored ? entry.path : planned) ?? null
+        const planned = entry || this.pages.get(id)?.restricted ? undefined : this.placeOf(id)
+        return this.notes.get(id)?.path ?? (entry && !entry.ignored && !entry.isFolder ? entry.path : planned) ?? null
       },
       pageAt: (path) => this.idByPath.get(path) ?? null,
-      titleOf: (id) => this.pages.get(id)?.title ?? this.state.pages[id]?.title ?? null,
+      titleOf: (id) => this.known.get(id)?.title ?? this.state.pages[id]?.title ?? null,
       resolve: (linkPath) => this.vault.resolveLink(linkPath, notePath),
       uploadName: (path) => this.state.pages[pageId]?.uploads?.[path]?.name ?? null,
     }
   }
 
+  /** Where a page without a note belongs: below the note of its parent, even if the user has
+   *  given that another name or place. */
+  private placeOf(id: string): string | undefined {
+    const planned = this.layout.get(id)
+    const parent = this.pages.get(id)?.parentId
+    if (planned === undefined || !parent) return planned
+    const entry = this.state.pages[parent]
+    const place = entry && !entry.ignored ? entry.path : this.placeOf(parent)
+    const plannedPlace = this.layout.get(parent)
+    if (place === undefined || plannedPlace === undefined || place === plannedPlace) return planned
+    return `${folderOf(place)}/${basename(planned)}`
+  }
+
   // --- New notes ----------------------------------------------------------------------
 
-  /** Creates the pages for new notes; their content follows with the other drafts. */
+  /** Creates the pages for new notes and their folders; the content of the notes follows with the
+   *  other drafts. */
   private async createPages(): Promise<void> {
     const depth = (note: Note): number => note.path.split('/').length
+    const fresh = new Map<Root, Note[]>()
     // Parents first.
     for (const note of [...this.newNotes].sort((a, b) => depth(a) - depth(b))) {
-      const space = this.spaceOf(note.path)
-      if (!space) continue
-      await this.guard(note.path, async () => {
-        if (!space.canWrite) throw new Error(NO_WRITE)
-        const parentId = this.parentFor(note, space)
-        if (parentId === null) throw new Error(`No page belongs to the folder "${dirname(note.path)}".`)
-        const properties = readFrontmatter(note.text)
-        if (!properties.valid) throw new Error('The properties of the note are not valid YAML.')
-        const title = properties.title?.trim() || firstHeading(note.text) || basename(note.path).replace(/\.md$/i, '')
+      const root = this.rootOf(note.path)!
+      if (root.space.canWrite && !readFrontmatter(note.text).valid) {
+        this.problem(note.path, 'The properties of the note are not valid YAML.')
+      } else {
+        fresh.set(root, [...(fresh.get(root) ?? []), note])
+      }
+    }
+    for (const root of [...fresh.keys()]) {
+      if (root.space.canWrite) continue
+      this.problem(root.folder, NO_WRITE)
+      fresh.delete(root)
+    }
+    if (!(await this.mayCreate(fresh))) return
 
-        const page = await this.client.createPage(space.id, parentId, title)
-        this.state.pages[page.id] = {
-          spaceId: space.id,
-          title: readFrontmatter(page.content).title ?? title,
-          path: note.path,
-          placedAt: note.path,
-          baseSha: null,
-          localSha: '',
-          pushed: { localSha: '', draftSha: page.baseSha },
-        }
-        this.notes.set(page.id, note)
-        this.idByPath.set(note.path, page.id)
-      })
+    let done = 0
+    const total = [...fresh.values()].flat().length
+    for (const [root, notes] of fresh) {
+      for (const note of notes) {
+        this.options.onProgress(`Creating pages (${++done}/${total})`)
+        await this.guard(note.path, () => this.createNotePage(root, note))
+        await this.options.saveState()
+      }
     }
   }
 
-  /** The page the note's folder belongs to; `null` if there is none, `undefined` for the top level
-   *  of a space without a root page. */
-  private parentFor(note: Note, space: Space): string | null | undefined {
-    const folder = dirname(note.path)
-    if (folder === space.folder && !this.hasRootPage(space)) return undefined
-    const id = this.idByPath.get(`${folder}.md`)
-    if (id === undefined || id === null) return null
-    const entry = this.state.pages[id]
-    if (entry?.ignored || entry?.deletionRequested) return null
-    return (this.pages.get(id)?.spaceId ?? entry?.spaceId) === space.id ? id : null
+  /** Asks before a pair is sent for the first time and before many pages are created. */
+  private async mayCreate(fresh: Map<Root, Note[]>): Promise<boolean> {
+    const items: NewPages[] = []
+    let ask = false
+    for (const [root, notes] of fresh) {
+      const paths = notes.map((note) => note.path)
+      const folders = this.missingFolders(root, paths)
+      items.push({ folder: root.folder, target: root.target, notes: paths, folders, publish: root.publish })
+      const isUsed = Object.values(this.state.pages).some((entry) => isInside(entry.path, root.folder))
+      if (!isUsed || paths.length + folders.length > ASK_ABOVE) ask = true
+    }
+    if (!ask) return true
+    if (await this.options.dialogs?.newPages(items)) return true
+    this.result.waiting += items.reduce((sum, item) => sum + item.notes.length, 0)
+    return false
   }
 
-  private hasRootPage(space: Space): boolean {
-    return [...this.pages.values()].some((page) => page.spaceId === space.id && page.path === 'index.md')
+  /** Folders that will need a page of their own. */
+  private missingFolders(root: Root, notes: string[]): string[] {
+    const missing = new Set<string>()
+    for (const path of notes) {
+      for (let folder = dirname(path); isInside(folder, root.folder); folder = dirname(folder)) {
+        if (!notes.includes(`${folder}.md`) && !this.hasPage(`${folder}.md`)) missing.add(folder)
+      }
+    }
+    if (root.top === undefined) missing.add(root.folder)
+    return [...missing].sort()
+  }
+
+  private async createNotePage(root: Root, note: Note): Promise<void> {
+    const parentId = await this.pageOfFolder(root, dirname(note.path))
+    const title = readFrontmatter(note.text).title?.trim() || folderOf(basename(note.path))
+    const page = await this.client.createPage(root.space.id, parentId ?? undefined, title)
+    this.created.add(page.id)
+    this.state.pages[page.id] = {
+      spaceId: root.space.id,
+      title: readFrontmatter(page.content).title ?? title,
+      path: note.path,
+      placedAt: note.path,
+      baseSha: null,
+      localSha: '',
+      pushed: { localSha: '', draftSha: page.baseSha },
+    }
+    this.notes.set(page.id, note)
+    this.idByPath.set(note.path, page.id)
+  }
+
+  /** The page the notes in `folder` go under; created if there is none. */
+  private async pageOfFolder(root: Root, folder: string): Promise<string | null> {
+    const isRoot = folder === root.folder
+    if (isRoot && root.top !== undefined) return root.top
+    const path = `${folder}.md`
+    if (!isRoot) {
+      if (this.hasPage(path)) {
+        const id = this.idByPath.get(path)!
+        const entry = this.state.pages[id]
+        if (entry?.ignored || entry?.deletionRequested) throw new Error(`The page of the folder "${folder}" is no longer synced.`)
+        return id
+      }
+      if (this.idByPath.get(path) === null) throw new Error(`The note "${path}" has no page in f451 yet.`)
+    }
+
+    const parentId = isRoot ? rootPageOf(root.space) : await this.pageOfFolder(root, dirname(folder))
+    const title = basename(folder)
+    let id: string
+    try {
+      const page = await this.client.createPage(root.space.id, parentId ?? undefined, title)
+      id = page.id
+      this.created.add(id)
+      this.rememberFolder(id, title, path, root.space, null).pushed = { localSha: '', draftSha: page.baseSha }
+    } catch (error) {
+      // There is a draft at this place that the plugin does not know. It serves as well.
+      const taken = error instanceof F451Error && error.status === 409 ? error.body.pageId : undefined
+      if (typeof taken !== 'string') throw error
+      const draft = await this.client.getDraft(taken)
+      if (!draft) throw error
+      id = taken
+      this.created.add(id)
+      this.rememberFolder(id, title, path, root.space, null).pushed = { localSha: draft.baseSha, draftSha: draft.baseSha }
+    }
+    this.idByPath.set(path, id)
+    if (isRoot) root.top = id
+    // At once, so that the page is published before its subpages.
+    const { pushed } = this.state.pages[id]!
+    if (pushed!.localSha === '') await this.guard(title, () => this.submit(id, pushed!.draftSha))
+    return id
+  }
+
+  private hasPage(path: string): boolean {
+    const id = this.idByPath.get(path)
+    if (!id) return false
+    const entry = this.state.pages[id]
+    return !(entry && isForgotten(entry))
   }
 
   // --- One page -----------------------------------------------------------------------
@@ -403,6 +621,7 @@ class Sync {
       if (page && this.mayPull) await this.pull(page)
       return
     }
+    if (note) delete entry.isFolder
 
     if (entry.deletionRequested) {
       if (!page) return forget(entry)
@@ -411,6 +630,8 @@ class Sync {
       delete entry.deletionRequested
       if (!note) return this.pull(page)
     }
+
+    if (entry.isFolder) return this.syncFolder(id, entry)
 
     if (!note) {
       const isOpenDraft = entry.baseSha === null && entry.pushed !== undefined
@@ -423,6 +644,13 @@ class Sync {
     const mainSha = page?.sha ?? null
     const noteSha = await this.noteSha(id, entry, note)
     const draft = entry.pushed ? await this.client.getDraft(id) : null
+    if (!draft && mainSha === noteSha) {
+      // Published as it is in the vault.
+      entry.baseSha = mainSha
+      entry.localSha = noteSha
+      delete entry.pushed
+      return
+    }
     const input = { entry, noteSha, mainSha, draftSha: draft?.baseSha ?? null }
     let action = plan(input)
 
@@ -440,8 +668,10 @@ class Sync {
     }
 
     switch (action) {
-      case 'nothing':
       case 'wait':
+        if (this.mayPush && this.wantsPublishing(entry) && draft?.baseSha === entry.pushed?.draftSha) this.toPush.push(id)
+        return
+      case 'nothing':
         return
       case 'pull':
         if (this.mayPull && page) await this.pull(page, note, main)
@@ -472,6 +702,40 @@ class Sync {
     }
   }
 
+  /** A page that stands for a folder: there is nothing to compare until somebody writes to it. */
+  private async syncFolder(id: string, entry: PageState): Promise<void> {
+    if (this.created.has(id)) return
+    const page = this.known.get(id)
+    if (!page) {
+      const draft = entry.baseSha === null ? await this.client.getDraft(id) : null
+      if (!draft) delete this.state.pages[id]
+      else if (this.mayPush && (entry.pushed?.localSha === '' || this.wantsPublishing(entry))) this.toPush.push(id)
+      return
+    }
+    if (entry.baseSha === null) {
+      entry.baseSha = page.sha
+      entry.localSha = page.sha ?? ''
+      delete entry.pushed
+    }
+    if (this.isTop(id)) return
+    if (page.sha !== entry.baseSha) {
+      if (this.mayPull) await this.pull(page)
+      return
+    }
+    const isUsed = [...this.notes.keys()].some((other) => this.ancestors(other).includes(id))
+    if (!isUsed && !(await this.vault.exists(folderOf(entry.path)))) this.askDeletion(id, 'vault')
+  }
+
+  /** f451 has refused to publish the page the last time. */
+  private wantsPublishing(entry: PageState): boolean {
+    return entry.pushed?.publish === true && this.publishes(entry)
+  }
+
+  private publishes(entry: PageState): boolean {
+    const root = this.rootOf(entry.path) ?? this.roots.find(({ folder }) => entry.path === `${folder}.md`)
+    return root?.publish === true
+  }
+
   /** SHA of the note in f451's form. */
   private async noteSha(id: string, entry: PageState, note: Note): Promise<string> {
     // A file that has changed since its upload counts as not uploaded, and so the note as changed.
@@ -487,14 +751,18 @@ class Sync {
   private async pull(page: Page, note?: Note, loaded?: PageText): Promise<void> {
     const old = this.state.pages[page.id]
     const target = this.layout.get(page.id)!
-    const movedByUser = old !== undefined && old.path !== old.placedAt
-    const path = note?.path ?? (movedByUser ? old.path : target)
+    const isPlaced = old !== undefined && (old.isFolder || old.path !== old.placedAt)
+    const path = note?.path ?? (isPlaced ? old.path : this.placeOf(page.id)!)
     if (!note && (await this.vault.exists(path))) throw new Error(`There is already another file at "${path}".`)
 
     const main = loaded ?? (await this.client.raw(page.id))
     const context = this.context(page.id, path)
-    const text = toVault(main.text, context)
-    await this.loadMedia(page.id, main.text, context, old?.baseSha !== main.sha, 'main')
+    // Where only f451's properties are new, links and images stay as the user has written them.
+    const own = note ? withPropertiesOf(main.text, note.text, toF451(note.text, context)) : null
+    const uploads = own === null ? undefined : old?.uploads
+    const text = own ?? toVault(main.text, context)
+    const uploaded = Object.values(uploads ?? {}).map((upload) => upload.name)
+    await this.loadMedia(page.id, main.text, context, old?.baseSha !== main.sha, 'main', uploaded)
 
     if (!note) {
       await this.vault.create(path, text)
@@ -511,7 +779,7 @@ class Sync {
       baseSha: main.sha,
       localSha: '',
     }
-    // First without the old uploads: the note now refers to the files in `_media/`.
+    if (uploads) entry.uploads = uploads
     this.state.pages[page.id] = entry
     entry.localSha = await gitBlobSha(toF451(text, context))
   }
@@ -528,8 +796,10 @@ class Sync {
     context: ConvertContext,
     all: boolean,
     from: 'main' | 'draft',
+    except: string[] = [],
   ): Promise<void> {
     for (const name of mediaNames(markdown)) {
+      if (except.includes(name)) continue
       const path = `${context.mediaFolder}/${name}`
       await this.guard(path, async () => {
         if (!all && (await this.vault.exists(path))) return
@@ -538,10 +808,10 @@ class Sync {
     }
   }
 
-  /** Saves the note as a draft and opens its review. */
+  /** Saves the note as a draft and submits it. */
   private async push(id: string, note: Note): Promise<void> {
     const entry = this.state.pages[id]!
-    if (!this.spaces.get(entry.spaceId)!.canWrite) throw new Error(NO_WRITE)
+    if (!this.rootOf(note.path)!.space.canWrite) throw new Error(NO_WRITE)
 
     if (!entry.pushed) {
       if (await this.client.getDraft(id)) {
@@ -569,8 +839,11 @@ class Sync {
       entry.pushed = { localSha: '', draftSha: await this.client.saveDraft(id, content, entry.pushed.draftSha) }
     }
 
+    // If the note was edited meanwhile, the next sync adds the `id` to it.
+    if (text !== note.text && (await this.vault.replace(note.path, note.text, text))) note.text = text
+
     try {
-      await this.client.openReview(id)
+      await this.submit(id, sha)
     } catch (error) {
       const noChanges =
         error instanceof F451Error && error.status === 422 && Object.values(error.body).includes('no_changes')
@@ -579,12 +852,46 @@ class Sync {
       await this.client.deleteDraft(id)
       delete entry.pushed
       entry.localSha = sha
-      return
     }
-    entry.pushed.localSha = sha
-    this.result.pushed++
-    // If the note was edited meanwhile, the next sync adds the `id` to it.
-    if (text !== note.text) await this.vault.replace(note.path, note.text, text)
+  }
+
+  /** Opens the review of the saved draft and publishes it if the pair says so. */
+  private async submit(id: string, sha: string): Promise<void> {
+    const entry = this.state.pages[id]!
+    const pushed = entry.pushed!
+    const isRetry = pushed.localSha === sha && pushed.publish === true
+    await this.client.openReview(id)
+    pushed.localSha = sha
+    if (!isRetry) this.result.pushed++
+    if (!this.publishes(entry)) return
+
+    pushed.publish = true
+    try {
+      await this.client.release(id)
+    } catch (error) {
+      if (isFatal(error)) throw error
+      throw new Error(`The review is open, but f451 has not published the page: ${messageOf(error)}`)
+    }
+    this.result.published++
+    if (entry.baseSha === null) entry.placedAt = ''
+    entry.baseSha = sha
+    entry.localSha = sha
+    delete entry.pushed
+
+    // f451 may have added properties, such as a version.
+    const main = await this.client.raw(id)
+    const note = this.notes.get(id)
+    if (!note) {
+      entry.baseSha = main.sha
+    } else if (main.sha !== sha && this.mayPull) {
+      const context = this.context(id, note.path)
+      const text = withPropertiesOf(main.text, note.text, toF451(note.text, context))
+      // Anything else is for the next sync.
+      if (text === null || !(await this.vault.replace(note.path, note.text, text))) return
+      note.text = text
+      entry.baseSha = main.sha
+      entry.localSha = await gitBlobSha(toF451(text, context))
+    }
   }
 
   private async upload(id: string, entry: PageState, files: string[]): Promise<void> {
@@ -721,15 +1028,19 @@ class Sync {
   }
 
   private async deleteInF451(id: string, entry: PageState, answers: Map<string, DeletionChoice>): Promise<void> {
-    // Part of the deletion review of a page above?
+    // Deleted together with a page above?
+    if (this.ancestors(id).some((ancestor) => isForgotten(this.state.pages[ancestor]))) {
+      return forget(entry)
+    }
     if (this.ancestors(id).some((ancestor) => this.state.pages[ancestor]?.deletionRequested)) {
       entry.deletionRequested = true
       return
     }
-    const kept = [...this.pages.keys()].find(
+    const kept = [...this.known.keys()].find(
       (other) =>
         this.ancestors(other).includes(id) &&
         !this.state.pages[other]?.deletionRequested &&
+        !isForgotten(this.state.pages[other]) &&
         !(answers.get(other) === 'delete' && !this.notes.has(other)),
     )
     if (kept !== undefined) {
@@ -737,8 +1048,12 @@ class Sync {
     }
     try {
       const { review } = await this.client.deletePage(id)
-      if (review) entry.deletionRequested = true
-      else forget(entry)
+      if (!review) return forget(entry)
+      entry.deletionRequested = true
+      if (!this.publishes(entry)) return
+      await this.client.release(id)
+      this.result.published++
+      forget(entry)
     } catch (error) {
       if (!(error instanceof F451Error && error.status === 404)) throw error
       forget(entry)
@@ -771,20 +1086,35 @@ class Sync {
 
   private ancestors(id: string): string[] {
     const found: string[] = []
-    let parent = this.pages.get(id)?.parentId
+    let parent = this.known.get(id)?.parentId
     while (parent && !found.includes(parent)) {
       found.push(parent)
-      parent = this.pages.get(parent)?.parentId
+      parent = this.known.get(parent)?.parentId
     }
     return found
   }
 
-  private spaceOf(path: string): Space | undefined {
-    return [...this.spaces.values()].find((space) => path.startsWith(`${space.folder}/`))
+  private rootOf(path: string): Root | undefined {
+    return this.roots.find((root) => isInside(path, root.folder))
+  }
+
+  /** The pair of a page that has no note yet. */
+  private rootOfPage(id: string): Root | undefined {
+    const above = this.ancestors(id)
+    const spaceId = this.known.get(id)?.spaceId
+    const inSpace = this.roots.filter((root) => root.space.id === spaceId)
+    return (
+      inSpace.find((root) => root.top && above.includes(root.top)) ??
+      inSpace.find((root) => root.top === null || root.top === rootPageOf(root.space))
+    )
+  }
+
+  private isTop(id: string): boolean {
+    return this.roots.some((root) => root.top === id)
   }
 
   private nameOf(id: string): string {
-    return this.pages.get(id)?.title ?? this.state.pages[id]?.title ?? id
+    return this.known.get(id)?.title ?? this.state.pages[id]?.title ?? id
   }
 
   private problem(where: string, message: string): void {
@@ -813,8 +1143,19 @@ function forget(entry: PageState): void {
   delete entry.deletionRequested
 }
 
-function isForgotten(entry: PageState): boolean {
-  return entry.ignored === true && entry.baseSha === null && entry.localSha === ''
+function isForgotten(entry: PageState | undefined): boolean {
+  return entry?.ignored === true && entry.baseSha === null && entry.localSha === ''
+}
+
+function rootPageOf(space: Space): string | null {
+  return space.pages.find((page) => page.path === 'index.md')?.id ?? null
+}
+
+/** The note with the properties of `main`; `null` if the text below them differs, too. `sent` is
+ *  the note in f451's form. */
+function withPropertiesOf(main: string, note: string, sent: string): string | null {
+  const [properties, body] = splitFrontmatter(main)
+  return body === splitFrontmatter(sent)[1] ? properties + splitFrontmatter(note)[1] : null
 }
 
 function isFatal(error: unknown): boolean {

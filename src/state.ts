@@ -6,14 +6,22 @@ export interface PageState {
   title: string
   /** Where the note is. */
   path: string
-  /** Where the plugin put it last; differs from `path` once the user has moved it. */
+  /** Where the plugin put it last; differs from `path` once the user has moved it. Empty for a
+   *  new page just published. */
   placedAt: string
   /** Blob SHA of the version on `main` last synced; `null` for a new page not yet released. */
   baseSha: string | null
   /** Blob SHA of the note in f451's form at that time. */
   localSha: string
   /** The draft the plugin has made and whose review is open. */
-  pushed?: { localSha: string; draftSha: string }
+  pushed?: {
+    localSha: string
+    draftSha: string
+    /** The page was to be published directly, but f451 has refused. */
+    publish?: boolean
+  }
+  /** The page stands for a folder and has no note; `path` is where its note would be. */
+  isFolder?: boolean
   deletionRequested?: boolean
   /** The user keeps one side only; the page is no longer synced. */
   ignored?: boolean
