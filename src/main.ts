@@ -14,6 +14,9 @@ import {
 import { emptyState, parseState, type SyncState } from './state'
 import { syncVault } from './sync'
 
+/** Name of the token in Obsidian's secret storage, which every vault has for itself. */
+const TOKEN_SECRET = 'f451-sync-token'
+
 export default class F451Plugin extends Plugin {
   settings: F451Settings = DEFAULT_SETTINGS
   /** The state of the last sync, for "Open this page in f451". */
@@ -73,10 +76,18 @@ export default class F451Plugin extends Plugin {
     this.scheduleAutoSync()
   }
 
+  get token(): string {
+    return this.app.secretStorage.getSecret(TOKEN_SECRET) ?? ''
+  }
+
+  set token(value: string) {
+    this.app.secretStorage.setSecret(TOKEN_SECRET, value)
+  }
+
   /** Throws with a readable message if address or token are unusable. */
   createClient(): F451Client {
     const baseUrl = checkAddress(this.settings.address)
-    const { token } = this.settings
+    const { token } = this
     if (!token) throw new Error('Enter a token in the settings.')
     return new F451Client({ baseUrl, token, http })
   }

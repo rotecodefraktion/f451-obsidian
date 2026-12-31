@@ -4,7 +4,7 @@ An Obsidian plugin that syncs notes with an [f451](https://github.com/rotecodefr
 knowledge base. You get the pages of the spaces you choose as notes. What you change arrives in
 f451 as a draft with an open review; the plugin never publishes anything itself.
 
-Needs f451 1.6 or later.
+Needs f451 1.6 or later and Obsidian 1.11.4 or later.
 
 ## Installation
 
@@ -86,10 +86,14 @@ it. If a page is gone from f451, you can delete the note or keep it.
 
 In `<vault>/.obsidian/plugins/f451-sync/`:
 
-- `data.json`: your settings, **including the token, unencrypted**. If you copy, share or sync the
-  vault with its `.obsidian` folder, the token goes with it.
+- `data.json`: your settings, without the token.
 - `state.json`: which pages were synced in which version. If it is lost, pages are matched by
   their `id` again and differing texts become conflicts.
+
+The token is in Obsidian's secret storage under the name `f451-sync-token`, outside the vault. It is
+not copied, shared or synced with the vault, so every device needs it entered once. On the desktop
+Obsidian encrypts it with the keychain of the system, if there is one. Other plugins of the vault
+can read that storage. If you no longer need the token, revoke it in f451.
 
 The plugin talks only to the f451 address you enter.
 

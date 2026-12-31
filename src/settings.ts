@@ -3,7 +3,6 @@ import type F451Plugin from './main'
 
 export interface F451Settings {
   address: string
-  token: string
   syncFolder: string
   spaceIds: string[]
   conflicts: 'ask' | 'vault' | 'f451'
@@ -14,7 +13,6 @@ export interface F451Settings {
 
 export const DEFAULT_SETTINGS: F451Settings = {
   address: '',
-  token: '',
   syncFolder: 'f451',
   spaceIds: [],
   conflicts: 'ask',
@@ -81,13 +79,14 @@ export class F451SettingTab extends PluginSettingTab {
       .setName('Token')
       .setDesc(
         'Create it in f451 under Settings → Personal access tokens with "Read and write". ' +
-          "Obsidian stores it unencrypted in the plugin's folder inside the vault.",
+          "Obsidian keeps it in its secret storage on this device, not in the vault.",
       )
       .addText((text) => {
         text.inputEl.type = 'password'
-        text.setValue(settings.token).onChange(async (value) => {
-          settings.token = value.trim()
+        text.setValue(this.plugin.token).onChange(async (value) => {
+          this.plugin.token = value.trim()
           this.spaces = null
+          // Restarts the automatic sync, which stops when a token is refused.
           await save()
         })
       })
