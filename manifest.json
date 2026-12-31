@@ -1,0 +1,9 @@
+{
+  "id": "f451-sync",
+  "name": "f451 Sync",
+  "version": "1.0.0",
+  "minAppVersion": "1.6.6",
+  "description": "Sync notes with an f451 knowledge base. Changes arrive there as drafts with a review.",
+  "author": "David Krcek",
+  "isDesktopOnly": false
+}

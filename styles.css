@@ -1,0 +1,45 @@
+.f451-conflict-modal {
+  width: min(1100px, 90vw);
+}
+
+.f451-path {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.f451-columns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--size-4-3);
+}
+
+.f451-column {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+
+.f451-text {
+  max-height: 45vh;
+  overflow: auto;
+  padding: var(--size-4-2);
+  border: var(--border-width) solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.f451-changed {
+  background: var(--text-highlight-bg);
+}
+
+.f451-space {
+  padding-left: var(--size-4-4);
+}
+
+.f451-problems {
+  user-select: text;
+}
