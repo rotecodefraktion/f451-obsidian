@@ -376,13 +376,20 @@ class Sync {
     }
   }
 
-  /** The page the note's folder belongs to. */
-  private parentFor(note: Note, space: Space): string | null {
-    const id = this.idByPath.get(`${dirname(note.path)}.md`)
+  /** The page the note's folder belongs to; `null` if there is none, `undefined` for the top level
+   *  of a space without a root page. */
+  private parentFor(note: Note, space: Space): string | null | undefined {
+    const folder = dirname(note.path)
+    if (folder === space.folder && !this.hasRootPage(space)) return undefined
+    const id = this.idByPath.get(`${folder}.md`)
     if (id === undefined || id === null) return null
     const entry = this.state.pages[id]
     if (entry?.ignored || entry?.deletionRequested) return null
     return (this.pages.get(id)?.spaceId ?? entry?.spaceId) === space.id ? id : null
+  }
+
+  private hasRootPage(space: Space): boolean {
+    return [...this.pages.values()].some((page) => page.spaceId === space.id && page.path === 'index.md')
   }
 
   // --- One page -----------------------------------------------------------------------

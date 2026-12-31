@@ -41,7 +41,7 @@ export class FakeF451 {
   private nextId = 1
 
   constructor() {
-    this.add('root', 'Docs', null)
+    this.add('root', 'Docs', null).path = 'index.md'
   }
 
   add(id: string, title: string, parentId: string | null, body = `Text of ${title}\n`): FakePage {
@@ -79,8 +79,7 @@ export class FakeF451 {
   }
 
   private pathFor(title: string, parentId: string | null): string {
-    if (parentId === null) return 'index.md'
-    const parent = (this.main.get(parentId) ?? this.drafts.get(parentId))!.path
+    const parent = parentId === null ? 'index.md' : (this.main.get(parentId) ?? this.drafts.get(parentId))!.path
     return `${parent.slice(0, -'index.md'.length)}${title.toLowerCase().replace(/ /g, '-')}/index.md`
   }
 

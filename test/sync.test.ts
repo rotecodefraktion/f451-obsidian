@@ -454,6 +454,36 @@ describe('new notes (D10)', () => {
     expect(f451.writes()).toEqual([])
   })
 
+  it('creates pages at the top level of a space without a root page', async () => {
+    f451.main.clear()
+    vault = new MemoryVault()
+    state = emptyState('https://wiki.test')
+    vault.files.set('Wiki/Docs/First.md', 'Text\n')
+    vault.files.set('Wiki/Docs/First/Child.md', 'Text\n')
+    vault.files.set('Wiki/Docs/Nowhere/New.md', 'Text\n')
+    const result = await sync()
+    expect(result.pushed).toBe(2)
+    expect(result.problems.map((problem) => problem.where)).toEqual(['Wiki/Docs/Nowhere/New.md'])
+    expect(f451.drafts.get('new-1')).toMatchObject({ parentId: null, path: 'first/index.md' })
+    expect(f451.drafts.get('new-2')).toMatchObject({ parentId: 'new-1' })
+
+    f451.release('new-1')
+    await sync()
+    vault.files.delete('Wiki/Docs/Nowhere/New.md')
+    expect(await sync()).toEqual(nothing)
+    expect(vault.files.has('Wiki/Docs/First.md')).toBe(true)
+  })
+
+  it('does not put a note at the top level while the root page is kept out of the sync', async () => {
+    vault.files.delete('Wiki/Docs.md')
+    deletionChoice = 'keep'
+    await sync()
+    f451.requests = []
+    vault.files.set('Wiki/Docs/New.md', 'Text\n')
+    expect((await sync()).problems.map((problem) => problem.where)).toEqual(['Wiki/Docs/New.md'])
+    expect(f451.writes()).toEqual([])
+  })
+
   it('goes on with a page whose creation was interrupted', async () => {
     vault.files.set('Wiki/Docs/New.md', 'Text\n')
     f451.intercept = (line) => (line.startsWith('PUT ') ? answer(401) : undefined)

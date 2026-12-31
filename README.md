@@ -49,7 +49,8 @@ A note keeps the frontmatter from f451 unchanged; its `id` identifies the page. 
 pages and to images are translated to links that work in Obsidian, and back when you send.
 
 A new note without `id` below a space folder becomes a new page under the page its folder belongs
-to. If there is no such page, it is reported.
+to. If there is no such page, it is reported. A note directly in the space folder goes under the
+root page, or to the top level if the space has none.
 
 ## How a change becomes a review
 
